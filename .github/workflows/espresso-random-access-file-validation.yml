@@ -1,0 +1,79 @@
+name: Validate EspressoLibs RandomAccessFile
+
+on:
+  push:
+    branches: [ci/espresso-random-access-file]
+
+permissions:
+  contents: read
+
+jobs:
+  espresso:
+    name: EspressoLibs / ${{ matrix.revision }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [upstream, patched]
+    env:
+      LD_DEBUG: unused
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.8'
+      - name: Select source revision
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          cp espresso/tests/RandomAccessFileTest.java "$RUNNER_TEMP/"
+          if [[ "$REVISION" == upstream ]]; then
+            git switch --detach 0cad82b8e40663ff80f958936ab4dc569b28dd03
+          fi
+          git log -1 --oneline
+      - name: Set up build tools
+        run: |
+          mx_version=$(jq -r .mx_version common.json)
+          git clone --depth 1 --branch "$mx_version" https://github.com/graalvm/mx.git "$RUNNER_TEMP/mx"
+          mkdir -p "$RUNNER_TEMP/jdks"
+          "$RUNNER_TEMP/mx/mx" --java-home= -y fetch-jdk --jdk-id labsjdk-ce-latest --to "$RUNNER_TEMP/jdks" --alias labsjdk
+          echo "$RUNNER_TEMP/mx" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/jdks/labsjdk/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=$RUNNER_TEMP/jdks/labsjdk" >> "$GITHUB_ENV"
+          echo "ESPRESSO_JAVA_HOME=$RUNNER_TEMP/jdks/labsjdk" >> "$GITHUB_ENV"
+          java -version
+          ninja --version
+      - name: Build Espresso JVM standalone
+        working-directory: espresso
+        run: mx --env jvm build --build-logs=silent --targets=ESPRESSO_JVM_STANDALONE
+      - name: Run regression with default Espresso
+        working-directory: espresso
+        run: |
+          mkdir -p "$RUNNER_TEMP/raf-classes"
+          javac --release 21 -d "$RUNNER_TEMP/raf-classes" "$RUNNER_TEMP/RandomAccessFileTest.java"
+          mx --env jvm espresso-launcher -version
+          mx --env jvm espresso-launcher -cp "$RUNNER_TEMP/raf-classes" RandomAccessFileTest
+      - name: Verify upstream fails with EspressoLibs enabled
+        if: matrix.revision == 'upstream'
+        working-directory: espresso
+        run: |
+          set +e
+          mx --env jvm espresso-launcher --experimental-options --java.UseEspressoLibs=true \
+            -cp "$RUNNER_TEMP/raf-classes" RandomAccessFileTest 2>&1 | tee "$RUNNER_TEMP/raf-upstream.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F 'UnsatisfiedLinkError: java.io.RandomAccessFile.getFilePointer()J' "$RUNNER_TEMP/raf-upstream.log"
+      - name: Run patched EspressoLibs gate
+        if: matrix.revision == 'patched'
+        working-directory: espresso
+        run: |
+          mx --env jvm gate --tags espresso-libs,imports --summary
+      - name: Run patched Espresso Checkstyle
+        if: matrix.revision == 'patched'
+        working-directory: espresso
+        run: mx --env jvm checkstyle --primary
+
